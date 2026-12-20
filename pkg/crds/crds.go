@@ -1870,6 +1870,12 @@ spec:
                 description: Indicates whether deployed resources must be left on
                   the managed cluster.
                 type: boolean
+              managedClusterServiceAccountNamespace:
+                description: |-
+                  ManagedClusterServiceAccountNamespace is the namespace, in the managed cluster, where the
+                  ServiceAccount to impersonate lives. If empty, the namespace where the Sveltos-applier
+                  is deployed is used.
+                type: string
               maxConsecutiveFailures:
                 description: |-
                   The maximum number of consecutive deployment failures that Sveltos will permit.
@@ -5128,6 +5134,20 @@ spec:
                   associated to ServiceAccount. If not specified, default value is used
                 format: int64
                 type: integer
+              managedClusterServiceAccountNamespace:
+                description: |-
+                  ManagedClusterServiceAccountNamespace is the namespace, in each matching managed cluster,
+                  where the ServiceAccount representing the tenant admin is created.
+                  If not set, the Sveltos namespace is used. Sveltos creates the namespace it runs in when missing.
+                  Any other namespace is never created by Sveltos: it must already exist in the managed cluster,
+                  otherwise the RoleRequest reports a failure for that cluster and is retried.
+                  For a given tenant admin (ServiceAccountNamespace/ServiceAccountName) and managed cluster,
+                  all RoleRequests matching that cluster must resolve to the same namespace. The first
+                  RoleRequest deployed in a cluster decides it; any RoleRequest asking for a different
+                  namespace reports a failure for that cluster.
+                maxLength: 63
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
               roleRefs:
                 description: |-
                   RoleRefs references all the Secret/ConfigMaps containing kubernetes
@@ -5652,6 +5672,18 @@ spec:
                   on the SveltosCluster still existing.
                   If not specified, the finalizer is removed immediately.
                 type: string
+              connectionCheckInterval:
+                description: |-
+                  ConnectionCheckInterval is how often Sveltos verifies the connection to the cluster.
+                  A cluster is declared down after ConsecutiveFailureThreshold consecutive failed checks, so
+                  the time needed to detect a cluster is down is about ConnectionCheckInterval multiplied by
+                  ConsecutiveFailureThreshold.
+                  If not specified, the connection is verified every minute.
+                  Minimum value is 5 seconds.
+                type: string
+                x-kubernetes-validations:
+                - message: connectionCheckInterval must be at least 5s
+                  rule: duration(self) >= duration('5s')
               consecutiveFailureThreshold:
                 default: 3
                 description: |-
@@ -8027,6 +8059,9 @@ spec:
                                                 Assuming there is a Flux GitRepository named 'flux-system' in the 'flux-system' namespace
                                                 syncing 'https://github.com/projectsveltos/helm-charts.git/', and the Helm charts are
                                                 located in the 'charts/projectsveltos' directory of that repository.
+
+                                                When the HelmChart is part of a Profile, <flux source namespace> is always set to the
+                                                Profile namespace, whatever value is specified.
                                             minLength: 1
                                             type: string
                                         signatureVerification:
@@ -10511,6 +10546,9 @@ spec:
                                                         Assuming there is a Flux GitRepository named 'flux-system' in the 'flux-system' namespace
                                                         syncing 'https://github.com/projectsveltos/helm-charts.git/', and the Helm charts are
                                                         located in the 'charts/projectsveltos' directory of that repository.
+
+                                                        When the HelmChart is part of a Profile, <flux source namespace> is always set to the
+                                                        Profile namespace, whatever value is specified.
                                                     minLength: 1
                                                     type: string
                                                 signatureVerification:
@@ -12224,6 +12262,24 @@ spec:
                                                     type: object
                                             type: object
                                             x-kubernetes-map-type: atomic
+                                        maxFailedClusters:
+                                            anyOf:
+                                                - type: integer
+                                                - type: string
+                                            description: |-
+                                                MaxFailedClusters is the number of clusters selected by this stage for which the
+                                                deployment can fail (or be reported unhealthy by the post-deployment health checks)
+                                                while the stage is still considered complete. Value can be an absolute number (ex: 5)
+                                                or a percentage of the clusters selected by the stage (ex: 10%).
+                                                When the number of failed clusters is above this value the pipeline stops at this stage.
+                                                Tolerated failures are not hidden: failed clusters are listed in the stage status.
+                                                Defaults to 0: every cluster selected by the stage must succeed.
+                                                Only clusters where the deployment failed are tolerated. Clusters which are not ready,
+                                                or which are paused while WaitForPausedClusters is true, are always waited for.
+                                                If ProfileSpec's MaxUpdate is set, a failed cluster keeps counting as being updated:
+                                                when as many clusters as MaxUpdate fail, no other cluster is updated.
+                                            pattern: ^((100|[0-9]{1,2})%|[0-9]+)$
+                                            x-kubernetes-int-or-string: true
                                         name:
                                             description: Name of the stage, e.g., "qa", "staging", "production".
                                             type: string
@@ -13043,6 +13099,15 @@ spec:
                                             x-kubernetes-validations:
                                                 - message: A trigger must have either a 'manual' or 'auto' field, but not both.
                                                   rule: has(self.manual) != has(self.auto)
+                                        waitForPausedClusters:
+                                            default: true
+                                            description: |-
+                                                WaitForPausedClusters, when true, makes the stage wait for the clusters it selects which
+                                                are ready but paused: the stage is not complete until Sveltos has deployed to them.
+                                                When false, paused clusters are not waited for and are not counted.
+                                                Clusters which are not ready are always waited for.
+                                                Defaults to true.
+                                            type: boolean
                                     required:
                                         - name
                                     type: object
@@ -13080,6 +13145,46 @@ spec:
                                 items:
                                     description: StageStatus defines the status for a given stage in a progressive deployment.
                                     properties:
+                                        clusterCounts:
+                                            description: ClusterCounts summarizes the state of the clusters selected by this stage.
+                                            properties:
+                                                failed:
+                                                    description: Failed is the number of clusters where deployment failed.
+                                                    format: int32
+                                                    type: integer
+                                                matching:
+                                                    description: Matching is the number of clusters currently selected by the stage.
+                                                    format: int32
+                                                    type: integer
+                                                pending:
+                                                    description: Pending is the number of clusters where deployment has not started yet.
+                                                    format: int32
+                                                    type: integer
+                                                provisioned:
+                                                    description: |-
+                                                        Provisioned is the number of clusters where the stage's ClusterProfile
+                                                        is fully deployed.
+                                                    format: int32
+                                                    type: integer
+                                                provisioning:
+                                                    description: |-
+                                                        Provisioning is the number of clusters where deployment has started
+                                                        and is not complete.
+                                                    format: int32
+                                                    type: integer
+                                            required:
+                                                - failed
+                                                - matching
+                                                - pending
+                                                - provisioned
+                                                - provisioning
+                                            type: object
+                                        clusterListsTruncated:
+                                            description: |-
+                                                ClusterListsTruncated is true when PendingClusters, ProvisioningClusters or
+                                                FailedClusters contain only part of the clusters. ClusterCounts always contains
+                                                the totals.
+                                            type: boolean
                                         currentStatusDescription:
                                             description: |-
                                                 CurrentStatusDescription provides a high-level description of where the stage is
@@ -13087,6 +13192,73 @@ spec:
                                                 "Waiting for all clusters to be Provisioned", "Running post-deployment health checks").
                                                 This helps users understand the current blocking state.
                                             type: string
+                                        failedClusters:
+                                            description: |-
+                                                FailedClusters lists the clusters selected by this stage where deployment failed,
+                                                with the reason.
+                                                At most MaxStageClusterListSize clusters are listed: see ClusterListsTruncated.
+                                            items:
+                                                description: |-
+                                                    FailedCluster describes an error encountered while trying to
+                                                    manage resources for a specific matching cluster.
+                                                properties:
+                                                    clusterRef:
+                                                        description: ClusterRef is a reference to the cluster where the failure occurred.
+                                                        properties:
+                                                            apiVersion:
+                                                                description: API version of the referent.
+                                                                type: string
+                                                            fieldPath:
+                                                                description: |-
+                                                                    If referring to a piece of an object instead of an entire object, this string
+                                                                    should contain a valid JSON/Go field access statement, such as desiredState.manifest.containers[2].
+                                                                    For example, if the object reference is to a container within a pod, this would take on a value like:
+                                                                    "spec.containers{name}" (where "name" refers to the name of the container that triggered
+                                                                    the event) or if no container name is specified "spec.containers[2]" (container with
+                                                                    index 2 in this pod). This syntax is chosen only to have some well-defined way of
+                                                                    referencing a part of an object.
+                                                                type: string
+                                                            kind:
+                                                                description: |-
+                                                                    Kind of the referent.
+                                                                    More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+                                                                type: string
+                                                            name:
+                                                                description: |-
+                                                                    Name of the referent.
+                                                                    More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                                                type: string
+                                                            namespace:
+                                                                description: |-
+                                                                    Namespace of the referent.
+                                                                    More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/
+                                                                type: string
+                                                            resourceVersion:
+                                                                description: |-
+                                                                    Specific resourceVersion to which this reference is made, if any.
+                                                                    More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#concurrency-control-and-consistency
+                                                                type: string
+                                                            uid:
+                                                                description: |-
+                                                                    UID of the referent.
+                                                                    More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#uids
+                                                                type: string
+                                                        type: object
+                                                        x-kubernetes-map-type: atomic
+                                                    failureMessage:
+                                                        description: |-
+                                                            FailureMessage is a human-readable explanation of why the
+                                                            ClusterSummary creation/update failed.
+                                                        type: string
+                                                    lastFailureTime:
+                                                        description: LastFailureTime is the time the error occurred.
+                                                        format: date-time
+                                                        type: string
+                                                required:
+                                                    - clusterRef
+                                                    - failureMessage
+                                                type: object
+                                            type: array
                                         failureMessage:
                                             description: FailureMessage reports a detailed error message if a failure occurred.
                                             type: string
@@ -13113,6 +13285,105 @@ spec:
                                         name:
                                             description: Name of the stage, e.g., "qa", "staging", "production".
                                             type: string
+                                        pendingClusters:
+                                            description: |-
+                                                PendingClusters lists the clusters selected by this stage which are not provisioned yet
+                                                and where deployment has not started, for instance because ClusterProfile's maxUpdate
+                                                does not allow more clusters to be updated at the same time.
+                                                At most MaxStageClusterListSize clusters are listed: see ClusterListsTruncated.
+                                            items:
+                                                description: ObjectReference contains enough information to let you inspect or modify the referred object.
+                                                properties:
+                                                    apiVersion:
+                                                        description: API version of the referent.
+                                                        type: string
+                                                    fieldPath:
+                                                        description: |-
+                                                            If referring to a piece of an object instead of an entire object, this string
+                                                            should contain a valid JSON/Go field access statement, such as desiredState.manifest.containers[2].
+                                                            For example, if the object reference is to a container within a pod, this would take on a value like:
+                                                            "spec.containers{name}" (where "name" refers to the name of the container that triggered
+                                                            the event) or if no container name is specified "spec.containers[2]" (container with
+                                                            index 2 in this pod). This syntax is chosen only to have some well-defined way of
+                                                            referencing a part of an object.
+                                                        type: string
+                                                    kind:
+                                                        description: |-
+                                                            Kind of the referent.
+                                                            More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+                                                        type: string
+                                                    name:
+                                                        description: |-
+                                                            Name of the referent.
+                                                            More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                                        type: string
+                                                    namespace:
+                                                        description: |-
+                                                            Namespace of the referent.
+                                                            More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/
+                                                        type: string
+                                                    resourceVersion:
+                                                        description: |-
+                                                            Specific resourceVersion to which this reference is made, if any.
+                                                            More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#concurrency-control-and-consistency
+                                                        type: string
+                                                    uid:
+                                                        description: |-
+                                                            UID of the referent.
+                                                            More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#uids
+                                                        type: string
+                                                type: object
+                                                x-kubernetes-map-type: atomic
+                                            type: array
+                                        provisioningClusters:
+                                            description: |-
+                                                ProvisioningClusters lists the clusters selected by this stage where deployment has
+                                                started and has not reached the Provisioned status yet.
+                                                At most MaxStageClusterListSize clusters are listed: see ClusterListsTruncated.
+                                            items:
+                                                description: ObjectReference contains enough information to let you inspect or modify the referred object.
+                                                properties:
+                                                    apiVersion:
+                                                        description: API version of the referent.
+                                                        type: string
+                                                    fieldPath:
+                                                        description: |-
+                                                            If referring to a piece of an object instead of an entire object, this string
+                                                            should contain a valid JSON/Go field access statement, such as desiredState.manifest.containers[2].
+                                                            For example, if the object reference is to a container within a pod, this would take on a value like:
+                                                            "spec.containers{name}" (where "name" refers to the name of the container that triggered
+                                                            the event) or if no container name is specified "spec.containers[2]" (container with
+                                                            index 2 in this pod). This syntax is chosen only to have some well-defined way of
+                                                            referencing a part of an object.
+                                                        type: string
+                                                    kind:
+                                                        description: |-
+                                                            Kind of the referent.
+                                                            More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+                                                        type: string
+                                                    name:
+                                                        description: |-
+                                                            Name of the referent.
+                                                            More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                                        type: string
+                                                    namespace:
+                                                        description: |-
+                                                            Namespace of the referent.
+                                                            More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/
+                                                        type: string
+                                                    resourceVersion:
+                                                        description: |-
+                                                            Specific resourceVersion to which this reference is made, if any.
+                                                            More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#concurrency-control-and-consistency
+                                                        type: string
+                                                    uid:
+                                                        description: |-
+                                                            UID of the referent.
+                                                            More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#uids
+                                                        type: string
+                                                type: object
+                                                x-kubernetes-map-type: atomic
+                                            type: array
                                     required:
                                         - name
                                     type: object
@@ -13450,6 +13721,10 @@ spec:
               jsonPath: .metadata.creationTimestamp
               name: Age
               type: date
+            - description: Features with changes not deployed because reconciliation is suspended
+              jsonPath: .status.pendingFeatures[*].featureID
+              name: Pending
+              type: string
             - description: Indicates whether HelmCharts are all provisioned
               jsonPath: .status.featureSummaries[?(@.featureID=="Helm")].status
               name: HelmCharts
@@ -14114,6 +14389,9 @@ spec:
                                                         Assuming there is a Flux GitRepository named 'flux-system' in the 'flux-system' namespace
                                                         syncing 'https://github.com/projectsveltos/helm-charts.git/', and the Helm charts are
                                                         located in the 'charts/projectsveltos' directory of that repository.
+
+                                                        When the HelmChart is part of a Profile, <flux source namespace> is always set to the
+                                                        Profile namespace, whatever value is specified.
                                                     minLength: 1
                                                     type: string
                                                 signatureVerification:
@@ -15939,6 +16217,50 @@ spec:
                                             description: LastAppliedTime is the time feature was last reconciled
                                             format: date-time
                                             type: string
+                                        referenceHashes:
+                                            description: |-
+                                                ReferenceHashes records, for each resource the feature configuration depends on (referenced
+                                                ConfigMaps, Secrets and sources, templateResourceRefs), a short hash of its content at the time
+                                                Hash was computed. Comparing it with the current content tells which resource changed when the
+                                                feature has changes not deployed yet (see ClusterSummary Status.PendingFeatures).
+                                                It always describes the configuration Hash was computed from. Not used by the Helm feature:
+                                                HelmReleaseSummaries already records the same information.
+                                            items:
+                                                description: ReferenceHash is a short hash of the content of a resource a feature depends on.
+                                                properties:
+                                                    hash:
+                                                        description: Hash is a short hash of the content of the resource
+                                                        type: string
+                                                    kind:
+                                                        description: Kind of the resource
+                                                        type: string
+                                                    name:
+                                                        description: Name of the resource
+                                                        type: string
+                                                    namespace:
+                                                        description: Namespace of the resource. Empty for cluster scoped resources.
+                                                        type: string
+                                                    source:
+                                                        description: Source tells where the resource is referenced from
+                                                        enum:
+                                                            - PolicyRef
+                                                            - KustomizationRef
+                                                            - TemplateResourceRef
+                                                        type: string
+                                                required:
+                                                    - hash
+                                                    - kind
+                                                    - name
+                                                    - source
+                                                type: object
+                                            type: array
+                                            x-kubernetes-list-type: atomic
+                                        referencesRecorded:
+                                            description: |-
+                                                ReferencesRecorded is true when ReferenceHashes was recorded together with Hash. An empty
+                                                ReferenceHashes then means the feature depends on no resource. It is false for a feature last
+                                                deployed by a version that did not record ReferenceHashes.
+                                            type: boolean
                                         resourceSummaryDeployed:
                                             description: |-
                                                 ResourceSummaryDeployed tracks whether a ResourceSummary was deployed
@@ -16075,6 +16397,15 @@ spec:
                                     type: object
                                 type: array
                                 x-kubernetes-list-type: atomic
+                            lastHandledRequest:
+                                description: |-
+                                    LastHandledRequest is the value of the profile.projectsveltos.io/request annotation
+                                    the ClusterSummary had the last time it was reconciled with all its features deployed and in sync
+                                    with the current configuration (spec and content of the referenced resources).
+                                    A client changes what is deployed, then sets a new value for the annotation on the
+                                    Profile/ClusterProfile: once LastHandledRequest is equal to that value, FeatureSummaries
+                                    describes the outcome of the change.
+                                type: string
                             nextReconcileTime:
                                 description: |-
                                     NextReconcileTime is the earliest time when this resource should be reconciled again.
@@ -16082,6 +16413,84 @@ spec:
                                     If not set, reconciliations will happen as usual.
                                 format: date-time
                                 type: string
+                            pendingFeatures:
+                                description: |-
+                                    PendingFeatures lists the features whose desired configuration differs from what is currently
+                                    deployed. It is only populated while reconciliation is suspended (for instance because the
+                                    cluster is paused): in that state nothing is deployed, so this tells which features will be
+                                    redeployed once reconciliation resumes. It is evaluated each time the ClusterSummary is
+                                    reconciled while suspended, so it reflects the state at that moment. Cleared when reconciliation
+                                    resumes.
+                                items:
+                                    description: PendingFeature describes a feature with changes that are not deployed yet.
+                                    properties:
+                                        featureID:
+                                            description: FeatureID is an identifier of the feature with pending changes
+                                            enum:
+                                                - Resources
+                                                - Helm
+                                                - Kustomize
+                                            type: string
+                                        items:
+                                            description: |-
+                                                Items lists what changed in the feature configuration, when it can be established.
+                                                For raw YAML and Kustomize a referenced resource is reported as a whole: which part of it
+                                                changed is not reported. Changes that cannot be attributed to an item (the profile settings,
+                                                or content fetched from a remote URL) are not listed.
+                                            items:
+                                                description: PendingItem describes one change not deployed yet.
+                                                properties:
+                                                    change:
+                                                        description: Change is what happened to the item
+                                                        enum:
+                                                            - Added
+                                                            - Removed
+                                                            - Changed
+                                                        type: string
+                                                    detail:
+                                                        description: Detail provides more information, for instance what changed in a HelmChart
+                                                        type: string
+                                                    kind:
+                                                        description: 'Kind of the item: the kind of the referenced resource, or HelmChart'
+                                                        type: string
+                                                    name:
+                                                        description: Name of the item. For a HelmChart it is the release name.
+                                                        type: string
+                                                    namespace:
+                                                        description: Namespace of the item. For a HelmChart it is the release namespace.
+                                                        type: string
+                                                required:
+                                                    - change
+                                                    - kind
+                                                    - name
+                                                type: object
+                                            type: array
+                                            x-kubernetes-list-type: atomic
+                                        itemsTruncated:
+                                            description: ItemsTruncated is true when more than MaxPendingItems items changed, so Items is not complete.
+                                            type: boolean
+                                        message:
+                                            description: |-
+                                                Message provides more information. Set when Reason is EvaluationFailed, or when Items does not
+                                                tell the whole story (for instance Items is empty because what changed cannot be attributed
+                                                to a referenced resource).
+                                            type: string
+                                        reason:
+                                            description: Reason is why the feature has pending changes
+                                            enum:
+                                                - ConfigurationChanged
+                                                - NotDeployed
+                                                - PendingRemoval
+                                                - EvaluationFailed
+                                            type: string
+                                    required:
+                                        - featureID
+                                        - reason
+                                    type: object
+                                type: array
+                                x-kubernetes-list-map-keys:
+                                    - featureID
+                                x-kubernetes-list-type: map
                             reconciliationSuspended:
                                 description: |-
                                     ReconciliationSuspended indicates whether the reconciliation loop for this
@@ -16824,6 +17233,9 @@ spec:
                                                 Assuming there is a Flux GitRepository named 'flux-system' in the 'flux-system' namespace
                                                 syncing 'https://github.com/projectsveltos/helm-charts.git/', and the Helm charts are
                                                 located in the 'charts/projectsveltos' directory of that repository.
+
+                                                When the HelmChart is part of a Profile, <flux source namespace> is always set to the
+                                                Profile namespace, whatever value is specified.
                                             minLength: 1
                                             type: string
                                         signatureVerification:
@@ -16945,6 +17357,23 @@ spec:
                                           rule: 'self.repositoryURL.startsWith(''oci'') ? size(self.repositoryName) >= 1 : true'
                                 type: array
                                 x-kubernetes-list-type: atomic
+                            instantiatedResourceNamespace:
+                                description: |-
+                                    InstantiatedResourceNamespace is the namespace where the ConfigMaps/Secrets instantiated by this
+                                    EventTrigger are created in the management cluster: the ones generated by ConfigMapGenerator and
+                                    SecretGenerator, and the ones instantiated from templates referenced in PolicyRefs and in the
+                                    ValuesFrom of HelmCharts and KustomizationRefs.
+                                    When empty, the namespace Sveltos is deployed in is used.
+                                    It can be expressed as a template and instantiated using
+                                    - .Cluster.metadata.namespace: namespace of the managed cluster
+                                    - .Cluster.metadata.name: name of the managed cluster
+                                    - .Cluster.kind: kind of the managed cluster object
+                                    - event data
+                                    When the EventTrigger is created by a tenant admin (ServiceAccount labels set) and this field is set,
+                                    the ConfigMaps/Secrets are created as the tenant ServiceAccount, which then needs permission to get,
+                                    create and patch ConfigMaps/Secrets in this namespace. The ClusterProfiles instantiated by the
+                                    EventTrigger reference them there.
+                                type: string
                             kustomizationRefs:
                                 description: |-
                                     Kustomization refs
@@ -19431,6 +19860,9 @@ spec:
                                                 Assuming there is a Flux GitRepository named 'flux-system' in the 'flux-system' namespace
                                                 syncing 'https://github.com/projectsveltos/helm-charts.git/', and the Helm charts are
                                                 located in the 'charts/projectsveltos' directory of that repository.
+
+                                                When the HelmChart is part of a Profile, <flux source namespace> is always set to the
+                                                Profile namespace, whatever value is specified.
                                             minLength: 1
                                             type: string
                                         signatureVerification:
